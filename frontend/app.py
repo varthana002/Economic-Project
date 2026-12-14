@@ -4,6 +4,7 @@ Run:  python -m streamlit run app.py
 """
 import copy
 import os
+import time
 
 import pandas as pd
 import plotly.express as px
@@ -92,8 +93,23 @@ def get(path, **params):
     return r.json()
 
 
+def load_latest():
+    """Fetch latest indicators, waiting briefly if the backend is booting."""
+    attempts = 20 if os.getenv("WAIT_FOR_BACKEND") == "1" else 1
+    if attempts == 1:
+        return pd.DataFrame(get("/api/latest"))
+    with st.spinner("Starting backend and loading economic data..."):
+        for i in range(attempts):
+            try:
+                return pd.DataFrame(get("/api/latest"))
+            except requests.RequestException:
+                if i == attempts - 1:
+                    raise
+                time.sleep(3)
+
+
 try:
-    df = pd.DataFrame(get("/api/latest"))
+    df = load_latest()
 except requests.RequestException:
     st.error("Cannot reach the backend. Start it first: "
              "open a terminal in the backend folder and run "
