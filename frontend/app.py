@@ -93,15 +93,15 @@ def get(path, **params):
     return r.json()
 
 
-def load_latest():
-    """Fetch latest indicators, waiting briefly if the backend is booting."""
+def fetch_with_wait(path, **params):
+    """Call backend, waiting briefly if it is still booting."""
     attempts = 20 if os.getenv("WAIT_FOR_BACKEND") == "1" else 1
     if attempts == 1:
-        return pd.DataFrame(get("/api/latest"))
+        return get(path, **params)
     with st.spinner("Starting backend and loading economic data..."):
         for i in range(attempts):
             try:
-                return pd.DataFrame(get("/api/latest"))
+                return get(path, **params)
             except requests.RequestException:
                 if i == attempts - 1:
                     raise
@@ -109,7 +109,7 @@ def load_latest():
 
 
 try:
-    df = load_latest()
+    years_list = fetch_with_wait("/api/years")
 except requests.RequestException:
     st.error("Cannot reach the backend. Start it first: "
              "open a terminal in the backend folder and run "
@@ -118,6 +118,7 @@ except requests.RequestException:
 
 with st.sidebar:
     st.header("Data")
+    year_choice = st.selectbox("Year", ["Latest available"] + years_list, index=0)
     if st.button("Refresh data from World Bank"):
         with st.spinner("Downloading..."):
             res = requests.post(f"{API}/api/refresh", timeout=180).json()
@@ -129,9 +130,20 @@ with st.sidebar:
     st.caption("Source: World Bank. The latest year differs by country and "
                "measure because countries report with a delay.")
 
-if "inflation" not in df.columns:
-    st.warning("The database is empty. Click 'Refresh data from World Bank' "
-               "in the sidebar (internet is needed).")
+selected_year = None if year_choice == "Latest available" else int(year_choice)
+try:
+    df = pd.DataFrame(get("/api/latest") if selected_year is None else get("/api/latest", year=selected_year))
+except requests.RequestException as exc:
+    st.error(f"Could not load data from the backend: {exc}")
+    st.stop()
+
+measures = [k for k in LABELS if k in df.columns and df[k].notna().any()]
+if not measures:
+    if selected_year is not None:
+        st.warning(f"No data reported for {selected_year} yet. Select another year or 'Latest available' in the sidebar.")
+    else:
+        st.warning("The database is empty. Click 'Refresh data from World Bank' "
+                   "in the sidebar (internet is needed).")
     st.stop()
 
 
@@ -142,17 +154,21 @@ def top(col, highest=True):
 
 
 k1, k2, k3 = st.columns(3)
-name, v = top("inflation", True)
-k1.metric(f"🔥 Highest inflation: {name}", f"{v:.1f}%")
-name, v = top("inflation", False)
-k2.metric(f"🧊 Lowest inflation: {name}", f"{v:.1f}%")
-if "gdp_growth" in df.columns:
+if "inflation" in measures:
+    name, v = top("inflation", True)
+    k1.metric(f"🔥 Highest inflation: {name}", f"{v:.1f}%")
+    name, v = top("inflation", False)
+    k2.metric(f"🧊 Lowest inflation: {name}", f"{v:.1f}%")
+if "gdp_growth" in measures:
     name, v = top("gdp_growth", True)
     k3.metric(f"🚀 Fastest GDP growth: {name}", f"{v:.1f}%")
-st.caption("Latest year available for each country. The year can differ between countries.")
+st.caption(
+    "Latest year available for each country. The year can differ between countries."
+    if selected_year is None
+    else f"Showing World Bank data for {selected_year}."
+)
 
 df = df.sort_values("country").reset_index(drop=True)
-measures = [k for k in LABELS if k in df.columns]
 names = list(df["country"])
 
 tab_cmp, tab_rank, tab_trend, tab_conv, tab_data = st.tabs(
@@ -187,11 +203,17 @@ with tab_cmp:
         show(fig)
 
         st.subheader("What the comparison shows")
+        label_to_key = {LABELS[k]: k for k in measures}
+        row_a = df.loc[df["country"] == a].iloc[0]
+        row_b = df.loc[df["country"] == b].iloc[0]
         pivot = sub.pivot(index="indicator", columns="country", values="value")
         for ind_label, r in pivot.iterrows():
             if pd.notna(r.get(a)) and pd.notna(r.get(b)):
                 hi = a if r[a] > r[b] else b
-                st.write(f"- **{ind_label}**: {a} {r[a]:.1f} vs {b} {r[b]:.1f}. "
+                yr_col = label_to_key[ind_label] + "_year"
+                ya = f" ({int(row_a[yr_col])})" if yr_col in row_a and pd.notna(row_a[yr_col]) else ""
+                yb = f" ({int(row_b[yr_col])})" if yr_col in row_b and pd.notna(row_b[yr_col]) else ""
+                st.write(f"- **{ind_label}**: {a} {r[a]:.1f}{ya} vs {b} {r[b]:.1f}{yb}. "
                          f"{hi} is higher.")
 
 # ---- Ranking and map -------------------------------------------------------
@@ -207,8 +229,12 @@ with tab_rank:
     scale = DIV_SCALE if key == "real_rate" else ORANGE_SCALE
 
     st.subheader(f"World map: {scope.lower()}")
+    year_col = f"{key}_year"
+    hover_extra = {year_col: True} if year_col in d.columns else None
     fig = px.choropleth(d, locations="code", color=key, hover_name="country",
-                        color_continuous_scale=scale, labels={key: LABELS[key]})
+                        hover_data=hover_extra,
+                        color_continuous_scale=scale,
+                        labels={key: LABELS[key], year_col: "Year"})
     fig.update_geos(showframe=False, showcoastlines=False, showland=True,
                     landcolor="#17171b", showcountries=True, countrycolor="#0a0a0c",
                     bgcolor="rgba(0,0,0,0)", projection_type="natural earth")
@@ -219,10 +245,13 @@ with tab_rank:
 
     st.subheader("Ranked countries")
     if scope == "All countries":
-        table = d[["country", key]].reset_index(drop=True)
+        cols = ["country", key] + ([year_col] if year_col in d.columns else [])
+        table = d[cols].reset_index(drop=True)
+        if year_col in table.columns:
+            table[year_col] = table[year_col].astype("Int64")
         table.insert(0, "rank", range(1, len(table) + 1))
-        st.dataframe(table.rename(columns={key: LABELS[key]}), hide_index=True,
-                     use_container_width=True, height=380)
+        st.dataframe(table.rename(columns={key: LABELS[key], year_col: "Year"}),
+                     hide_index=True, use_container_width=True, height=380)
     else:
         ranked = d.sort_values(key)
         fig = px.bar(ranked, x=key, y="country", orientation="h", text=key,

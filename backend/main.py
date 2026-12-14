@@ -1,11 +1,12 @@
 """FastAPI backend.  Run:  python -m uvicorn main:app --reload"""
+import threading
 import time
 from contextlib import asynccontextmanager
 
 import requests
 from fastapi import FastAPI, HTTPException
 
-from database import connect, init_db, needs_refresh
+from database import connect, init_db, is_stale, needs_refresh
 from fetcher import CURRENCY, PUBLIC_INDICATORS, refresh_all
 
 
@@ -15,6 +16,8 @@ async def lifespan(app: FastAPI):
     if needs_refresh():  # first run: download data automatically
         count, failed = refresh_all()
         print(f"First run: saved {count} rows. Failed: {failed or 'none'}")
+    elif is_stale():  # keep year-by-year data fresh automatically
+        threading.Thread(target=refresh_all, daemon=True).start()
     yield
 
 
@@ -53,14 +56,30 @@ def live_rates():
     return _live
 
 
+@app.get("/api/years")
+def years():
+    """All years present in the database, newest first."""
+    with connect() as db:
+        rows = db.execute("SELECT DISTINCT year FROM observations ORDER BY year DESC").fetchall()
+    return [r["year"] for r in rows]
+
+
 @app.get("/api/latest")
-def latest():
-    """Latest available value of every indicator for every country."""
+def latest(year: int | None = None):
+    """Latest available value (or a specific year's value) of every indicator for every country."""
     names = country_names()
     out = {c: {"code": c, "country": n, "currency": CURRENCY.get(c)}
            for c, n in names.items()}
     with connect() as db:
-        for r in db.execute(LATEST_SQL):
+        rows = (
+            db.execute(LATEST_SQL)
+            if year is None
+            else db.execute(
+                "SELECT country, indicator, value, year FROM observations WHERE year = ?",
+                (year,),
+            )
+        )
+        for r in rows:
             if r["country"] in out and r["indicator"] in PUBLIC_INDICATORS:
                 out[r["country"]][r["indicator"]] = round(r["value"], 2)
                 out[r["country"]][r["indicator"] + "_year"] = r["year"]

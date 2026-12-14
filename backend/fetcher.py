@@ -1,7 +1,8 @@
 """Downloads data for ALL countries from the World Bank API into SQLite."""
+from datetime import date
 import requests
 
-from database import connect
+from database import connect, mark_refreshed
 
 BASE = "https://api.worldbank.org/v2"
 
@@ -71,7 +72,8 @@ def refresh_countries():
 
 def fetch_indicator(name, valid_codes):
     code, mult = INDICATORS[name]
-    records = fetch_pages(f"{BASE}/country/all/indicator/{code}", {"date": "2012:2026"})
+    end_year = max(2026, date.today().year)
+    records = fetch_pages(f"{BASE}/country/all/indicator/{code}", {"date": f"2012:{end_year}"})
     return [
         (r["countryiso3code"], name, int(r["date"]), r["value"] * mult)
         for r in records
@@ -122,4 +124,5 @@ def refresh_all():
                 "INSERT OR REPLACE INTO observations VALUES (?, ?, ?, ?)", rows
             )
             derive_price_level(db)
+        mark_refreshed()
     return len(rows), failed
